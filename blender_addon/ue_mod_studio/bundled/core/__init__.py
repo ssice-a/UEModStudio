@@ -1,0 +1,1 @@
+"""UEModStudio core library."""

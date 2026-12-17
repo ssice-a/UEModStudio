@@ -1,0 +1,10 @@
+schema_version = "1.0.0"
+
+id = "ue_mod_studio"
+version = "0.6.0"
+name = "UE Mod Studio"
+tagline = "Minimalist EFF-style UE5 Mod Workbench: PSK Import, Material Properties Overrides, Toggle Groups & Auto UE Cook"
+maintainer = "UEModStudio"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]

@@ -1,0 +1,36 @@
+# Python / Blender
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Unreal Engine generated & local state
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/
+Build/
+*.sln
+*.vcxproj*
+.vs/
+.vsconfig
+.vscode/
+.idea/
+
+# ModHub / Authoring workspace outputs & user character test mods
+Content/Characters/
+Content/ModHub/Configs/
+out*/
+dump_*/
+inspect*.txt
+diff_*.txt
+*.log
+*.zip
+*.pak
+*.utoc
+*.ucas
+
+# OS files
+.DS_Store
+Thumbs.db

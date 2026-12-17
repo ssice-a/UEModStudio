@@ -1,0 +1,17 @@
+* text=auto
+
+# Source & config scripts
+*.py text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.cpp text eol=crlf
+*.h text eol=crlf
+*.cs text eol=crlf
+*.ini text eol=crlf
+*.uproject text eol=lf
+
+# Unreal binary assets
+*.uasset binary
+*.umap binary
+*.ubulk binary
+*.png binary
