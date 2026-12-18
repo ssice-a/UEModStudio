@@ -558,6 +558,54 @@ def validate_imported_bones(skel_mesh, reference_bones: List[dict]) -> List[str]
     return sorted(expected_names - actual_names) if actual_names else []
 
 
+def restore_source_material_slots(mesh, target, bindings):
+    """Restore material indices after UE removes zero-face FBX slots, without creating sections."""
+    unused = set(target.unused_source_slots)
+    active = sorted(set(bindings) - unused)
+    # Use the FBX import names, not the duplicate gameplay slot names.
+    names = {bindings[i][2].casefold(): i for i in active}
+    if "" in names or len(names) != len(active) or len(bindings) != len(target.materials):
+        raise RuntimeError(f"{target.target_ue_path}: missing binding or ambiguous FBX material names")
+    ordered = [None] * len(bindings)
+    imported_order = []
+    for sm in mesh.get_editor_property("materials"):
+        key = str(sm.get_editor_property("imported_material_slot_name")).casefold()
+        i = names.pop(key, None)
+        if i is None:
+            raise RuntimeError(f"{target.target_ue_path}: unexpected imported FBX material {key!r}")
+        ordered[i] = sm
+        imported_order.append(i)
+    if names:
+        raise RuntimeError(f"{target.target_ue_path}: missing FBX materials {sorted(names)}")
+    for i in unused:
+        ordered[i] = unreal.SkeletalMaterial()
+    for i, sm in enumerate(ordered):
+        slot, material, _ = bindings[i]
+        sm.set_editor_property("material_slot_name", slot)
+        sm.set_editor_property("material_interface", material)
+    editor = unreal.get_editor_subsystem(unreal.SkeletalMeshEditorSubsystem)
+
+    def sections():
+        return [editor.get_lod_material_slot(mesh, 0, i) for i in range(editor.get_num_sections(mesh, 0))]
+
+    expected = [imported_order[i] for i in sections()]
+    mesh.set_editor_property("materials", ordered)
+    if imported_order != list(range(len(imported_order))) and sections() != expected:
+        # UE 5.4 caches section indices on a materials-only edit. Invalidate derived data
+        # once at import, rebuilding from the unchanged imported material slot names.
+        prop = "support_ray_tracing"
+        original = mesh.get_editor_property(prop)
+        mesh.set_editor_property(prop, original, notify_mode=unreal.PropertyAccessChangeNotifyMode.ALWAYS)
+    actual = sections()
+    if actual != expected or set(actual) != set(active):
+        raise RuntimeError(f"{target.target_ue_path}: section remap failed {actual}, expected {expected}")
+    for i, sm in enumerate(mesh.get_editor_property("materials")):
+        slot, material, _ = bindings[i]
+        if str(sm.get_editor_property("material_slot_name")) != slot or sm.get_editor_property("material_interface") != material:
+            raise RuntimeError(f"{target.target_ue_path}: binding mismatch at slot {i}")
+    log_info(f"Restored native layout, reserved {sorted(unused)}, LOD0 sections {actual}")
+
+
 def import_skeletal_mesh_target(
     mesh_target: MeshTarget,
     manifest: ModManifest,
@@ -682,7 +730,9 @@ def import_skeletal_mesh_target(
 
     # 6. Rebind Material Slots — match by exact imported FBX material name FIRST so UE's FBX importer
     #    can NEVER scramble materials even if polygon-first-seen order differs from Blender slot index!
-    if slot_materials:
+    if mesh_target.source_material_slots:
+        restore_source_material_slots(sk_mesh, mesh_target, slot_materials)
+    elif slot_materials:
         cur_mats = list(sk_mesh.get_editor_property("materials"))
         by_fbx_name = {
             fbx_name: (slot_name, mat_asset)
@@ -712,6 +762,9 @@ def import_skeletal_mesh_target(
                     log_info(f"  Bound slot[{cur_idx}] imported='{imp_name}' -> slot_name='{slot_name}' -> {mat_asset.get_name()}")
             log_info(f"Matched {matched_count}/{len(cur_mats)} material slots by FBX material name.")
         else:
+            log_warn(
+                f"Material slots on '{target_path}' have no fbx_material_name metadata; falling back to positional index binding."
+            )
             for idx, (slot_name, mat_asset, _) in sorted(slot_materials.items()):
                 while len(cur_mats) <= idx:
                     cur_mats.append(unreal.SkeletalMaterial())
@@ -720,11 +773,25 @@ def import_skeletal_mesh_target(
                 if slot_name:
                     sm.set_editor_property("material_slot_name", slot_name)
                 cur_mats[idx] = sm
+        if len(cur_mats) < len(slot_materials):
+            log_warn(
+                f"Material slot count mismatch on '{target_path}': imported {len(cur_mats)} slots vs manifest {len(slot_materials)}."
+            )
         sk_mesh.set_editor_property("materials", cur_mats)
 
     # 7. Rebind PhysicsAsset & PostProcessAnimBlueprint
     if phys_asset is not None:
         sk_mesh.set_editor_property("physics_asset", phys_asset)
+    elif mesh_target.physics_asset_ue_path:
+        raise RuntimeError(
+            f"PhysicsAsset '{mesh_target.physics_asset_ue_path}' could not be created/loaded for '{target_path}'"
+        )
+
+    _assert_skeletal_mesh_bindings(
+        sk_mesh,
+        target_path,
+        require_physics=bool(mesh_target.physics_asset_ue_path),
+    )
 
     needs_modhub = bool(manifest.toggle_groups or manifest.morph_sliders or manifest.custom_anims)
     if needs_modhub and manifest.bootstrap_mode == "postprocess_bridge":
@@ -785,6 +852,11 @@ def import_skeletal_mesh_target(
         extra_mesh = load_asset_if_exists(extra_path)
         if not dup_ok or extra_mesh is None:
             raise RuntimeError(f"Failed to duplicate SkeletalMesh '{target_path}' -> extra target '{extra_path}'")
+        _assert_skeletal_mesh_bindings(
+            extra_mesh,
+            extra_path,
+            require_physics=bool(mesh_target.physics_asset_ue_path),
+        )
         unreal.EditorAssetLibrary.save_loaded_asset(extra_mesh, only_if_is_dirty=False)
         mod_assets.add(extra_path)
         built_meshes.append(extra_mesh)
@@ -905,6 +977,35 @@ def _set_uds_field(struct_obj, field_map: Dict[str, str], logical_name: str, val
         return False
 
 
+def _assert_skeletal_mesh_bindings(sk_mesh, target_path: str, require_physics: bool = False) -> None:
+    """Assert built SkeletalMesh preserves non-null Skeleton and optional PhysicsAsset before cook."""
+    if sk_mesh.get_editor_property("skeleton") is None:
+        raise RuntimeError(f"SkeletalMesh '{target_path}' has null Skeleton after import/duplication!")
+    if require_physics and sk_mesh.get_editor_property("physics_asset") is None:
+        raise RuntimeError(f"SkeletalMesh '{target_path}' has null PhysicsAsset despite configured physics_asset_ue_path!")
+
+
+def _resolve_logical_mod_id(manifest: ModManifest) -> str:
+    """Return canonical ModId (shared_mod_id when syncing across variants, else manifest.mod_id)."""
+    return (getattr(manifest, "shared_mod_id", "") or "").strip() or manifest.mod_id
+
+
+def _collect_target_mesh_names(manifest: ModManifest) -> List[str]:
+    """Collect deduplicated SkeletalMesh asset names including extra_target_ue_paths and shared_mesh_names."""
+    mesh_names: List[str] = []
+    for m in manifest.meshes:
+        for raw_p in [m.target_ue_path] + list(m.extra_target_ue_paths or []):
+            if not raw_p:
+                continue
+            _, mname = split_ue_path(raw_p)
+            if mname and mname not in mesh_names:
+                mesh_names.append(mname)
+    for extra_name in (getattr(manifest, "shared_mesh_names", None) or []):
+        if extra_name and extra_name not in mesh_names:
+            mesh_names.append(extra_name)
+    return mesh_names
+
+
 def build_mod_config_data_asset(manifest: ModManifest, mod_assets: Set[str], orig_pp_bp=None):
     """Create & populate /Game/ModHub/Configs/PDA_ModConfig_<mod_id> (Chunk 99) from ModHub PDA_ModConfig."""
     pda_bp = load_asset_if_exists(MODHUB_CONFIG_BP_PATH)
@@ -931,22 +1032,14 @@ def build_mod_config_data_asset(manifest: ModManifest, mod_assets: Set[str], ori
         log_warn(f"Failed to create DataAsset {cfg_path}")
         return None
 
-    logical_mod_id = (getattr(manifest, "shared_mod_id", "") or "").strip() or manifest.mod_id
+    logical_mod_id = _resolve_logical_mod_id(manifest)
     _set_bp_prop(cfg_asset, ["ModId", "mod_id"], logical_mod_id)
     _set_bp_prop(cfg_asset, ["DisplayName", "display_name"], manifest.display_name or logical_mod_id)
     if manifest.meshes:
         _set_bp_prop(cfg_asset, ["TargetMeshPath", "target_mesh_path"], normalize_ue_path(manifest.meshes[0].target_ue_path))
-        mesh_names: List[str] = []
-        for m in manifest.meshes:
-            for raw_p in [m.target_ue_path] + list(m.extra_target_ue_paths or []):
-                if not raw_p:
-                    continue
-                _, mname = split_ue_path(raw_p)
-                if mname and mname not in mesh_names:
-                    mesh_names.append(mname)
-        for extra_name in (getattr(manifest, "shared_mesh_names", None) or []):
-            if extra_name and extra_name not in mesh_names:
-                mesh_names.append(extra_name)
+        mesh_names = _collect_target_mesh_names(manifest)
+        if not mesh_names:
+            raise RuntimeError(f"Manifest '{manifest.mod_id}' has meshes configured but resolved empty TargetMeshNames.")
         _set_bp_prop(cfg_asset, ["TargetMeshNames", "target_mesh_names"], mesh_names)
         if manifest.game_id == "SilverPalace":
             # Built-in ModHub_Base already scans APawn, ASkeletalMeshActor, PlotActorBase, PlotActor,
@@ -1229,11 +1322,16 @@ def export_modhub_runtime_config(manifest: ModManifest) -> str:
     out_dir = os.path.join(proj_dir, "Saved", "ModStudio", "Configs")
     os.makedirs(out_dir, exist_ok=True)
     cfg_path = os.path.join(out_dir, f"ModConfig_{manifest.mod_id}.json")
+    logical_mod_id = _resolve_logical_mod_id(manifest)
     runtime_cfg = {
-        "mod_id": manifest.mod_id,
-        "display_name": manifest.display_name,
+        "mod_id": logical_mod_id,
+        "package_mod_id": manifest.mod_id,
+        "shared_mod_id": getattr(manifest, "shared_mod_id", "") or "",
+        "display_name": manifest.display_name or logical_mod_id,
         "author": manifest.author,
         "version": manifest.version,
+        "target_mesh_path": normalize_ue_path(manifest.meshes[0].target_ue_path) if manifest.meshes else "",
+        "target_mesh_names": _collect_target_mesh_names(manifest),
         "target_meshes": [
             p
             for m in manifest.meshes

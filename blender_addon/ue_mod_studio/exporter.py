@@ -69,6 +69,10 @@ def _compact_and_reorder_mesh_materials(
     preferred_order_ptrs: Optional[List[int]] = None,
     cloned_mat_ptrs: Optional[set] = None,
     vanilla_slot_order: Optional[List[str]] = None,
+    source_slots=None,
+    temp_materials=None,
+    reserved=None,
+    preserve_unused=False,
 ) -> dict:
     """Strip 0-face material slots and reorder slots preserving exact vanilla slot indices 0..V-1.
 
@@ -82,8 +86,8 @@ def _compact_and_reorder_mesh_materials(
     Returns {old_slot_index: new_slot_index} mapping for all used slots.
     """
     old_indices = [p.material_index for p in mesh_data.polygons]
-    used_old = sorted(set(old_indices))
     old_mats = list(mesh_data.materials)
+    used_old = list(range(len(old_mats))) if preserve_unused else sorted(set(old_indices))
     pref_rank = {ptr: i for i, ptr in enumerate(preferred_order_ptrs or [])}
     cloned_set = cloned_mat_ptrs or set()
 
@@ -100,7 +104,7 @@ def _compact_and_reorder_mesh_materials(
     vanilla_claimed: List[int] = []
     claimed_set: set = set()
     if vanilla_slot_order:
-        for vsn in vanilla_slot_order:
+        for slot_index, vsn in enumerate(vanilla_slot_order):
             best_i = None
             best_rank = None
             for old_i in used_old:
@@ -112,13 +116,34 @@ def _compact_and_reorder_mesh_materials(
                 mode = getattr(getattr(mat, "uems", None), "mode", "reuse_original")
                 if mode != "reuse_original":
                     continue
-                if _mat_slot_name(mat) != vsn:
+                if source_slots:
+                    expected = source_slots[slot_index][1]
+                    if mat.uems.original_mi_path.strip() != expected:
+                        continue
+                    # PSK names may be MI object names. Ambiguous pairs require exact names.
+                    if _mat_slot_name(mat) != vsn and not (
+                        _mat_slot_name(mat) == expected.rsplit("/", 1)[-1]
+                        and sum(path == expected for _, path in source_slots) == 1
+                    ):
+                        continue
+                elif _mat_slot_name(mat) != vsn:
                     continue
                 is_clone = mat.as_pointer() in cloned_set
                 rank = (1 if is_clone else 0, pref_rank.get(mat.as_pointer(), 5000 + old_i), old_i)
                 if best_rank is None or rank < best_rank:
                     best_rank = rank
                     best_i = old_i
+            if best_i is None and source_slots:
+                # An empty slot is metadata only. No extra vertices, faces or draw sections.
+                mat = bpy.data.materials.new(f"UEMS_Reserved_{slot_index}")
+                temp_materials.append(mat)
+                mat.uems.mode = "reuse_original"
+                mat.uems.slot_name = vsn
+                mat.uems.original_mi_path = source_slots[slot_index][1]
+                mat.uems.is_configured = True
+                best_i = len(old_mats)
+                old_mats.append(mat)
+                reserved.append(slot_index)
             if best_i is not None:
                 vanilla_claimed.append(best_i)
                 claimed_set.add(best_i)
@@ -139,6 +164,8 @@ def _compact_and_reorder_mesh_materials(
         return (2, pref_rank.get(ptr, 5000 + old_i), old_i)
 
     remaining = sorted((i for i in used_old if i not in claimed_set), key=_rem_sort_key)
+    if preserve_unused:
+        remaining.sort()
     ordered_old = vanilla_claimed + remaining
     remap = {old_i: new_i for new_i, old_i in enumerate(ordered_old)}
 
@@ -146,7 +173,7 @@ def _compact_and_reorder_mesh_materials(
     for old_i in ordered_old:
         mesh_data.materials.append(old_mats[old_i] if 0 <= old_i < len(old_mats) else None)
     for p, oi in zip(mesh_data.polygons, old_indices):
-        p.material_index = remap[oi]
+        p.material_index = remap.get(oi, 0)
     mesh_data.update()
     return remap
 
@@ -170,15 +197,17 @@ def _build_temp_merged_export_mesh(
     prev_active = context.view_layer.objects.active
     prev_selected = list(context.selected_objects)
     prev_mode = prev_active.mode if (prev_active and hasattr(prev_active, "mode")) else "OBJECT"
-    if prev_active and prev_mode != "OBJECT":
-        bpy.ops.object.mode_set(mode="OBJECT")
-
     # Canonical UV channel names (UV0 + EXTRAUV0 etc.) & Color Attribute from config_obj (fallback to first mesh that has them)
     canon_uv_names: List[str] = []
     canon_col_name = None
     canon_col_domain = "CORNER"
     canon_col_type = "BYTE_COLOR"
     game_id = getattr(getattr(scene, "uems", None), "game_id", "SilverPalace")
+    source_slots = []
+    if game_id == "SilverPalace":
+        ensure_core_importable(scene)
+        from .source_slots import read_source_slots
+        source_slots = read_source_slots(config_obj)
     canon_default_rgba = [0.5, 0.5, 0.5, 0.5] if game_id == "SilverPalace" else [1.0, 1.0, 1.0, 1.0]
     for o in [config_obj] + [m for m in source_meshes if m != config_obj]:
         if len(o.data.uv_layers) > len(canon_uv_names):
@@ -207,6 +236,7 @@ def _build_temp_merged_export_mesh(
     # Map (orig_mat_ptr, toggle_sig) -> effective Blender material (original for first sig, cloned for extra sigs)
     mat_by_key = {}
     first_sig_for_mat = {}
+    config_sig = None
     temp_cloned_mats: List[bpy.types.Material] = []
     cloned_mat_ptrs = set()
     clone_counter = {}
@@ -219,11 +249,15 @@ def _build_temp_merged_export_mesh(
     base_mtx_inv = base_mtx.inverted()
 
     try:
+        if prev_active and prev_mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
         for src in source_meshes:
             if src is None or src.type != "MESH" or src.data is None or len(src.data.polygons) == 0:
                 continue
 
             sig = _compute_mesh_toggle_signature(src, toggle_groups) if include_toggles else ()
+            if src == config_obj:
+                config_sig = sig
 
             cp_data = src.data.copy()
             cp = src.copy()
@@ -294,7 +328,14 @@ def _build_temp_merged_export_mesh(
                         # Clone temporary material keeping identical Material.uems so UE gives it its own section.
                         idx_k = clone_counter.get(mptr, 0) + 1
                         clone_counter[mptr] = idx_k
-                        cloned = orig_m.copy()
+                        if source_slots and orig_m.uems.mode == "reuse_original":
+                            # Extra visibility sections need only a distinct FBX name and the same MI reference.
+                            cloned = bpy.data.materials.new("UEMS_Section")
+                            cloned.uems.is_configured = True
+                            cloned.uems.mode = "reuse_original"
+                            cloned.uems.original_mi_path = orig_m.uems.original_mi_path
+                        else:
+                            cloned = orig_m.copy()
                         clean_tag = re.sub(r"[^A-Za-z0-9_]+", "_", src.name).strip("_")[:18] or f"P{idx_k}"
                         cloned.name = f"{orig_m.name}__TG{idx_k}_{clean_tag}"
                         # Keep original UE MaterialSlotName (do NOT append __TG{k}: Silver Palace's
@@ -333,26 +374,30 @@ def _build_temp_merged_export_mesh(
                 cp.select_set(True)
             context.view_layer.objects.active = merged
             bpy.ops.object.join()
+            temp_copies = [merged]
             # Immediately free orphaned source copy mesh datablocks so cloned materials drop refcount cleanly
             for md in temp_copy_meshes[1:]:
                 if md and md.users == 0:
                     bpy.data.meshes.remove(md)
 
-        # Collect exact vanilla slot order so indices 0..V-1 stay aligned with game MIEffect / UI configs
-        vanilla_slot_order = []
-        try:
+        reserved = []
+        if source_slots:
+            vanilla_slot_order = [sn for sn, _ in source_slots]
+        else:
             ensure_core_importable(scene)
             vanilla_slot_order, _ = _collect_vanilla_slot_info(config_obj, config_obj)
-        except Exception:
-            vanilla_slot_order = []
 
-        # Reorder & compact final material slots cleanly while preserving vanilla indices 0..V-1
         _compact_and_reorder_mesh_materials(
             merged.data,
             preferred_order_ptrs=preferred_order_ptrs,
             cloned_mat_ptrs=cloned_mat_ptrs,
             vanilla_slot_order=vanilla_slot_order,
+            source_slots=source_slots,
+            temp_materials=temp_cloned_mats,
+            reserved=reserved,
         )
+        if source_slots:
+            merged["_uems_export_layout"] = json.dumps([source_slots, reserved])
 
         # Ensure merged object carries config_obj's uems metadata & shared Armature binding
         arm = find_armature_for_mesh(config_obj)
@@ -381,6 +426,12 @@ def _build_temp_merged_export_mesh(
             obj_to_slot_indices[src.as_pointer()] = slots
             obj_to_slot_indices[src.name] = slots
 
+        if source_slots:
+            for i, slot in enumerate(config_obj.material_slots):
+                mat = slot.material
+                actual = mat_by_key.get((mat.as_pointer(), config_sig)) if mat else None
+                index = mat_ptr_to_slot.get(actual.as_pointer()) if actual else None
+                obj_to_slot_indices["source", i] = [] if index is None else [index]
         return merged, obj_to_slot_indices, temp_cloned_mats
     except Exception:
         for cp in temp_copies:
@@ -542,7 +593,9 @@ def validate_mesh_for_ue(
                         f"材质 '{mname}' 模式为「复用游戏原版」但未绑定原版 MI 路径！"
                         f"进游戏必白模/丢材质（请改为「新建继承材质」选模板，或点「从场景借材质 / 导入 MI JSON」）。"
                     )
-            if mslot.mode == "override_instance":
+            if mslot.mode == "override_instance" and game_id == "SilverPalace":
+                errors.append(f"白银之城禁止覆盖游戏材质 [{slot_idx}] {mname}，请选择新建继承材质。")
+            elif mslot.mode == "override_instance":
                 warnings.append(f"材质槽 [{slot_idx}] '{mname}' 使用覆盖原版模式，推荐改用「新建继承材质」。")
             if mslot.mode in ("new_instance", "override_instance"):
                 pp, _, _ = _resolve_material_parent(mslot)
@@ -724,8 +777,8 @@ def validate_mesh_for_ue(
                 if arm is None or t_arm is None or t_arm == arm:
                     missing_toggle_objs.append(f"{g.group_name}->{tobj.name}")
         if missing_toggle_objs:
-            warnings.append(
-                f"以下切换组引用的网格当前未选中，导出将缺少这些部件: {', '.join(missing_toggle_objs[:6])}（可点「全选角色部件」）。"
+            errors.append(
+                f"切换组缺少网格，继续导出会丢失切换状态: {', '.join(missing_toggle_objs[:6])}。请全选角色部件或移除无关的切换组。"
             )
 
     # 5. Silver Palace PostProcessAnimBP cross-variant mismatch guard
@@ -944,18 +997,28 @@ def select_all_character_parts(context) -> str:
             part_meshes.append(o)
             seen.add(o.as_pointer())
 
-    # Also include any visible mesh referenced by toggle groups on the same armature
+    # Include explicitly assigned toggle targets hidden by preview (H).
+    # Keep disabled, excluded, wrong-rig and unmanaged objects out of the selection.
     scene_uems = getattr(scene, "uems", None)
     if scene_uems is not None:
         for g in scene_uems.toggle_groups:
             for mb in g.members:
                 tobj = getattr(mb, "target_object", None)
                 if tobj and tobj.type == "MESH" and tobj.name in bpy.data.objects:
-                    if tobj.as_pointer() not in seen and not tobj.hide_viewport and not tobj.hide_get():
-                        t_arm = find_armature_for_mesh(tobj)
-                        if t_arm is None or t_arm == arm:
-                            part_meshes.append(tobj)
-                            seen.add(tobj.as_pointer())
+                    if tobj.as_pointer() in seen or tobj.hide_viewport or tobj.name not in context.view_layer.objects:
+                        continue
+                    t_arm = find_armature_for_mesh(tobj)
+                    hidden = tobj.hide_get()
+                    if hidden:
+                        if not scene_uems.include_toggles or t_arm != arm or tobj.hide_select:
+                            continue
+                        tobj.hide_set(False)
+                        if not tobj.visible_get():
+                            tobj.hide_set(True)
+                            continue
+                    if t_arm is None or t_arm == arm:
+                        part_meshes.append(tobj)
+                        seen.add(tobj.as_pointer())
 
     if not part_meshes:
         return f"骨架 '{arm.name}' 下没有可见的 Mesh 部件。"
@@ -1021,6 +1084,8 @@ def preview_final_export_slots(context) -> List[dict]:
             safe_sn, remapped = resolve_safe_ue_slot_name(
                 raw_sn, vanilla_slots, orig_mi_path=orig_mi, orig_mi_to_slots=orig_mi_to_slots, game_id=game_id
             )
+            if game_id == "SilverPalace" and si < len(vanilla_slots):
+                safe_sn, remapped = vanilla_slots[si], raw_sn != vanilla_slots[si]
             parent_label = orig_mi.rsplit("/", 1)[-1] if orig_mi else "(未绑定!)"
             if mode != "reuse_original" and mslot is not None:
                 pp, _, _ = _resolve_material_parent(mslot)
@@ -1100,7 +1165,7 @@ def _scale_action_location_fcurves(action, factor: float) -> None:
                 kp.handle_right.y *= factor
 
 
-def export_ue_skeletal_fbx(context, mesh_obj, arm_obj, out_fbx_path: str) -> None:
+def export_ue_skeletal_fbx(context, mesh_obj, arm_obj, out_fbx_path: str, *, disposable_data=False) -> None:
     """Export SkeletalMesh FBX in native UE centimeters (UnitScaleFactor=1.0, root.Scale3D=(1,1,1))."""
     os.makedirs(os.path.dirname(os.path.abspath(out_fbx_path)), exist_ok=True)
 
@@ -1134,7 +1199,8 @@ def export_ue_skeletal_fbx(context, mesh_obj, arm_obj, out_fbx_path: str) -> Non
         scene.collection.objects.link(tmp_arm)
         tmp_arm.hide_set(False)
 
-        tmp_mesh_data = mesh_obj.data.copy()
+        # Only the exporter's private merged data can be baked in place.
+        tmp_mesh_data = mesh_obj.data if disposable_data and mesh_obj.data.users == 1 else mesh_obj.data.copy()
         tmp_mesh = mesh_obj.copy()
         tmp_mesh.data = tmp_mesh_data
         tmp_mesh.name = f"{mesh_obj.name}_UEExportTmp"
@@ -1347,6 +1413,13 @@ def _collect_vanilla_slot_info(mesh_obj, cfg_source) -> Tuple[List[str], Dict[st
     from core.fmodel_parser import parse_skeletal_mesh_json
     from core.game_profiles import is_silverpalace_vanilla_slot_name
 
+    if mesh_obj.get("_uems_export_layout"):
+        rows, _ = json.loads(mesh_obj["_uems_export_layout"])
+        by_path = {}
+        for sn, path in rows:
+            by_path.setdefault(path, []).append(sn)
+        return [sn for sn, _ in rows], by_path
+
     vanilla_slots: List[str] = []
     orig_mi_to_slots: Dict[str, List[str]] = {}
     seen = set()
@@ -1421,10 +1494,12 @@ def _build_mesh_target(
     game_id = getattr(context.scene.uems, "game_id", "SilverPalace")
     vanilla_slots, orig_mi_to_slots = _collect_vanilla_slot_info(mesh_obj, cfg_source)
 
+    source_slots, reserved = json.loads(mesh_obj.get("_uems_export_layout", "[[],[]]"))
     obj_cfg = cfg_source.uems
     safe_mesh = "".join(c if c.isalnum() or c == "_" else "_" for c in cfg_source.name) or f"part_{part_idx}"
     mesh_fbx = os.path.join(export_work_dir, f"{mod_id}_{safe_mesh}.fbx")
-    export_ue_skeletal_fbx(context, mesh_obj, arm_obj, mesh_fbx)
+    export_ue_skeletal_fbx(context, mesh_obj, arm_obj, mesh_fbx,
+                           disposable_data=bool(source_slots and config_obj_override and mesh_obj != cfg_source))
 
     mat_overrides: List[MaterialOverride] = []
     # Deduplicate identical local/packed textures across ALL material slots & meshes
@@ -1451,6 +1526,9 @@ def _build_mesh_target(
             orig_mi_to_slots=orig_mi_to_slots,
             game_id=game_id,
         )
+        if slot_idx < len(source_slots):
+            slot_name = source_slots[slot_idx][0]
+            remapped = slot_name != raw_slot_name
         if remapped:
             print(
                 f"[UEModStudio] Auto-mapped slot[{slot_idx}] '{fbx_mat_name}' "
@@ -1580,6 +1658,8 @@ def _build_mesh_target(
             preserve_vertex_colors=obj_cfg.preserve_vertex_colors,
             import_morph_targets=obj_cfg.import_morph_targets,
             materials=mat_overrides,
+            source_material_slots=source_slots,
+            unused_source_slots=reserved,
         ),
         arm_obj,
     )
@@ -1656,15 +1736,29 @@ def export_manifest_and_assets(
     try:
         if use_batch:
             for idx, m_obj in enumerate(target_objs):
-                mt, arm_o = _build_mesh_target(
-                    context,
-                    m_obj,
-                    export_work_dir,
-                    effective_mod_id,
-                    idx,
-                    shared_tex_ue_paths=shared_tex_ue_paths,
-                    exported_packed_images=exported_packed_images,
-                )
+                batch_obj, batch_mats = m_obj, []
+                if scene_cfg.game_id == "SilverPalace":
+                    batch_obj, mapping, batch_mats = _build_temp_merged_export_mesh(
+                        context, m_obj, [m_obj], False, ())
+                    if idx == 0:
+                        temp_merged_obj, temp_cloned_mats = batch_obj, batch_mats
+                        obj_to_slot_indices, toggle_resolve_obj = mapping, batch_obj
+                try:
+                    mt, arm_o = _build_mesh_target(
+                        context, batch_obj, export_work_dir, effective_mod_id, idx,
+                        shared_tex_ue_paths=shared_tex_ue_paths,
+                        exported_packed_images=exported_packed_images,
+                        config_obj_override=m_obj,
+                    )
+                finally:
+                    if idx and batch_obj != m_obj:
+                        md = batch_obj.data
+                        bpy.data.objects.remove(batch_obj, do_unlink=True)
+                        if not md.users:
+                            bpy.data.meshes.remove(md)
+                        for cm in batch_mats:
+                            if not cm.users:
+                                bpy.data.materials.remove(cm)
                 mesh_targets.append(mt)
                 if primary_arm is None:
                     primary_arm = arm_o
@@ -1680,7 +1774,7 @@ def export_manifest_and_assets(
                 for g in scene_cfg.toggle_groups
                 for mb in g.members
             )
-            need_temp_merge = len(merge_sources) > 1 or has_mesh_toggles
+            need_temp_merge = scene_cfg.game_id == "SilverPalace" or len(merge_sources) > 1 or has_mesh_toggles
             if not need_temp_merge:
                 # Also compact empty 0-face material slots cleanly on single-mesh export!
                 used_slots = {p.material_index for p in primary_obj.data.polygons}
@@ -1907,6 +2001,11 @@ def export_manifest_and_assets(
             baseline_snapshot=baseline_snapshot,
         )
         manifest_path = os.path.join(export_work_dir, "mod_manifest.json")
+        if scene_cfg.game_id == "SilverPalace":
+            from core.manifest_schema import validate_manifest
+            errors, _ = validate_manifest(manifest, check_files_exist=False)
+            if errors:
+                raise ValueError("\n".join(errors))
         manifest.save(manifest_path)
         return manifest_path
     finally:

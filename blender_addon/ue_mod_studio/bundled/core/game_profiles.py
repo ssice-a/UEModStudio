@@ -258,7 +258,7 @@ def infer_mit_preset_for_slot(slot_name: str, parent_path: str = "") -> str:
 # Silver Palace SPCompData_PawnAvatar & PlotPartConfigDataAsset hide any MaterialSlotName
 # outside the active state's PawnPartMaterialVisibilityGroupConfig whitelist.
 _SP_VANILLA_SLOT_RE = re.compile(
-    r"^(Body|Skin|Equip|Hair|Face|Hat|Socks|Cloth|Weapon|Sword|Eye|Lash|Pupil|Cornea|Iris|Accessories|Prop)\d+_[A-Z]\d*(?:_NoTex)?$",
+    r"^(Body|Skin|Equip|Hair|Face|Hat|Socks|Cloth|Weapon|Sword|Eye|Lash|Pupil|Cornea|Iris|Accessories|Prop|Duct|Glass|Reactor)\d+_[A-Z]\d*(?:_NoTex)?$",
     re.IGNORECASE,
 )
 

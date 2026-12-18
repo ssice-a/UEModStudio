@@ -561,16 +561,23 @@ def normalize_ue_skeletal_object(
     if inferred_ue:
         cfg.target_ue_path = inferred_ue
 
-    # 4. If sibling SK_*.json (full UE Properties JSON) exists right next to PSK, sync it automatically!
+    # 4. If sibling SK_*.json (full UE Properties JSON) exists next to PSK or under FModel Content Root, sync it!
     synced_full_json = False
     if auto_sync_json and psk_abs:
-        sibling_json = os.path.splitext(psk_abs)[0] + ".json"
-        if os.path.isfile(sibling_json):
-            try:
-                sync_object_from_fmodel_json(context, mesh_obj, sibling_json)
-                synced_full_json = True
-            except Exception:
-                synced_full_json = False
+        cand_jsons = [os.path.splitext(psk_abs)[0] + ".json"]
+        if content_root and inferred_ue and inferred_ue.startswith("/Game/"):
+            cand_jsons.append(os.path.join(content_root, *inferred_ue[6:].split("/")) + ".json")
+        if inferred_ue:
+            from .source_slots import reference_path
+            cand_jsons.append(str(reference_path(inferred_ue)))
+        for cand_j in cand_jsons:
+            if cand_j and os.path.isfile(cand_j):
+                try:
+                    sync_object_from_fmodel_json(context, mesh_obj, cand_j)
+                    synced_full_json = True
+                    break
+                except Exception:
+                    synced_full_json = False
 
     # 5. Populate reference bones from Armature if not already loaded from Skeleton JSON
     bone_count = 0
@@ -657,8 +664,13 @@ def normalize_ue_skeletal_object(
                         tex_bound_total += _setup_blender_material_nodes(mat, pmi, content_root)
                         mat["_uems_auto_wired"] = True
 
-    # Auto-pair Silver Palace Body01 <-> State01_Body01 extra target if not set yet
-    if cfg.target_ue_path and not cfg.extra_target_ue_paths:
+    if context.scene.uems.game_id == "SilverPalace":
+        if not synced_full_json and inferred_ue and os.path.isfile(psk_abs):
+            from .source_slots import remember_psk
+            remember_psk(mesh_obj, psk_abs)
+        # A similarly named State mesh is not proof of a matching slot layout.
+        # Leave extra targets to explicit author configuration.
+    elif cfg.target_ue_path and not cfg.extra_target_ue_paths:
         if "_C_State01_Body01" in cfg.target_ue_path:
             cfg.extra_target_ue_paths = cfg.target_ue_path.replace("_C_State01_Body01", "_C_Body01")
         elif "_C_Body01" in cfg.target_ue_path:

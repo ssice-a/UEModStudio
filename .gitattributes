@@ -6,6 +6,7 @@
 *.md text eol=lf
 *.cpp text eol=crlf
 *.h text eol=crlf
+*.inl text eol=crlf
 *.cs text eol=crlf
 *.ini text eol=crlf
 *.uproject text eol=lf

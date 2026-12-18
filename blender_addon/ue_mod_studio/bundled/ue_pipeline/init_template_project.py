@@ -18,6 +18,8 @@ from core.game_profiles import load_profiles, GameProfile
 
 def deploy_prebuilt_modhub(project_dir: str, ue_version: str, overwrite: bool = False) -> int:
     """Copy pre-compiled pure-Blueprint ModHub_Base .uasset files into Content/ModHub/Core/."""
+    import hashlib
+
     # Match exact minor version (e.g. '5.4' or '5.6')
     parts = (ue_version or "").split(".")
     ver_key = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else ue_version
@@ -25,16 +27,28 @@ def deploy_prebuilt_modhub(project_dir: str, ue_version: str, overwrite: bool = 
     if not os.path.isdir(src_dir):
         return 0
 
+    def _sha(p: str) -> str:
+        with open(p, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
     dst_dir = os.path.join(project_dir, "Content", "ModHub", "Core")
     os.makedirs(dst_dir, exist_ok=True)
+    src_files = sorted(glob.glob(os.path.join(src_dir, "*.uasset")))
+    expected_names = {os.path.basename(p) for p in src_files}
+    for existing in glob.glob(os.path.join(dst_dir, "*.uasset")):
+        if os.path.basename(existing) not in expected_names:
+            try:
+                os.remove(existing)
+            except OSError:
+                pass
     copied = 0
-    for src in sorted(glob.glob(os.path.join(src_dir, "*.uasset"))):
+    for src in src_files:
         dst = os.path.join(dst_dir, os.path.basename(src))
         if (
             overwrite
             or not os.path.isfile(dst)
             or os.path.getsize(src) != os.path.getsize(dst)
-            or os.path.getmtime(src) > os.path.getmtime(dst) + 1.0
+            or _sha(src) != _sha(dst)
         ):
             shutil.copy2(src, dst)
             copied += 1

@@ -9,7 +9,7 @@ public class ModHubOptEditor : ModuleRules
             "Core", "CoreUObject", "Engine", "InputCore", "UMG", "Slate", "SlateCore", "AnimGraphRuntime"
         });
         PrivateDependencyModuleNames.AddRange(new string[] {
-            "UnrealEd", "BlueprintGraph", "KismetCompiler", "UMGEditor", "AnimGraph",
+            "SlateNullRenderer", "UnrealEd", "BlueprintGraph", "KismetCompiler", "UMGEditor", "AnimGraph",
             "Kismet", "AssetRegistry", "AssetTools", "EditorFramework"
         });
     }

@@ -574,7 +574,14 @@ def sync_object_from_fmodel_json(context, obj, mesh_json_path: str, skel_json_pa
     cfg = obj.uems
     cfg.is_configured = True
     cfg.fmodel_mesh_json = mesh_json_path
-    cfg.target_ue_path = parsed_mesh.package_path
+    if parsed_mesh.package_path:
+        cfg.target_ue_path = parsed_mesh.package_path
+    elif not cfg.target_ue_path:
+        from core.fmodel_parser import infer_ue_path_from_export_file
+        cfg.target_ue_path = infer_ue_path_from_export_file(mesh_json_path)
+    if context.scene.uems.game_id == "SilverPalace":
+        from .source_slots import remember_json
+        remember_json(obj, parsed_mesh)
     cfg.skeleton_ue_path = parsed_mesh.skeleton_path
     cfg.physics_asset_ue_path = parsed_mesh.physics_asset_path
     cfg.original_postprocess_bp = parsed_mesh.postprocess_bp_path
@@ -609,6 +616,12 @@ def sync_object_from_fmodel_json(context, obj, mesh_json_path: str, skel_json_pa
         if idx >= len(obj.material_slots):
             continue
         mslot = obj.material_slots[idx]
+        if context.scene.uems.game_id == "SilverPalace" and mslot.material:
+            current = mslot.material.uems
+            if current.mode != "reuse_original" or (
+                    current.original_mi_path and current.original_mi_path != slot.material_path):
+                # A shortened or edited object is not a positional copy of the source.
+                continue
         if mslot.material is None:
             m = bpy.data.materials.new(name=slot.slot_name or f"Slot_{idx}")
             m.use_nodes = True
@@ -700,6 +713,8 @@ def resolve_flag_slot_indices(obj, flag, obj_to_slot_indices: Optional[Dict[int,
         if found:
             return found
     sidx = int(getattr(flag, "slot_index", -1))
+    if sidx >= 0 and obj_to_slot_indices is not None and ("source", sidx) in obj_to_slot_indices:
+        return list(obj_to_slot_indices["source", sidx])
     if 0 <= sidx < len(obj.material_slots):
         return [sidx]
     sname = (getattr(flag, "slot_name", "") or "").strip()
@@ -922,6 +937,47 @@ def apply_mit_preset_to_slot(slot_cfg, preset_key: str, mod_id: str = "my_custom
     return apply_mit_preset_to_material_cfg(slot_cfg, preset_key, mod_id=mod_id, reset_params=reset_params)
 
 
+def _prepare_mod_slots(context, obj):
+    """For bound meshes, restore missing native slots before an explicit add/borrow operation."""
+    if context.scene.uems.game_id != "SilverPalace" or not obj.uems.target_ue_path:
+        return [], {}
+    ensure_core_importable(context.scene)
+    from .source_slots import read_source_slots
+    from .exporter import _compact_and_reorder_mesh_materials
+    rows = read_source_slots(obj)
+    names = [sn for sn, _ in rows]
+    mats = list(obj.data.materials)
+    if len(mats) >= len(rows) and all(
+            mats[i] and mats[i].uems.mode == "reuse_original"
+            and mats[i].uems.original_mi_path == path
+            and mats[i].uems.slot_name in {sn, path.rsplit("/", 1)[-1]}
+            for i, (sn, path) in enumerate(rows)):
+        return names, {}
+    if obj.mode != "OBJECT" or obj.data.users > 1 or any(ms.link != "DATA" for ms in obj.material_slots):
+        raise ValueError("补齐原版材质槽需要物体模式、单用户网格及数据关联的材质。")
+    active = obj.active_material_index
+    mapping = _compact_and_reorder_mesh_materials(
+        obj.data, vanilla_slot_order=names, source_slots=rows, temp_materials=[], reserved=[],
+        preserve_unused=True)
+    obj.active_material_index = mapping.get(active, 0)
+    return names, mapping
+
+
+def _move_faces(obj, mapping):
+    if not mapping:
+        return
+    if obj.mode == "EDIT":
+        bm = bmesh.from_edit_mesh(obj.data)
+        for face in bm.faces:
+            face.material_index = mapping.get(face.material_index, face.material_index)
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    else:
+        for poly in obj.data.polygons:
+            if poly.material_index in mapping:
+                poly.material_index = mapping[poly.material_index]
+        obj.data.update()
+
+
 def add_new_mod_material_slot(context, obj, slot_name: str, preset_key: str = "MIT_CharacterPBR") -> str:
     """Create a brand-new Blender Material slot configured with Material.uems inheriting an MIT_* template."""
     ensure_core_importable(context.scene)
@@ -930,26 +986,10 @@ def add_new_mod_material_slot(context, obj, slot_name: str, preset_key: str = "M
     if obj is None or obj.type != "MESH":
         raise ValueError("请先选中一个 Mesh 物体。")
 
-    # Collect existing vanilla MaterialSlotNames on obj (so Silver Palace visibility whitelists never hide the new slot)
-    vanilla_slots = []
-    if getattr(context.scene.uems, "game_id", "SilverPalace") == "SilverPalace":
-        raw_j = (getattr(obj.uems, "fmodel_mesh_json", "") or "").strip() if hasattr(obj, "uems") else ""
-        if raw_j:
-            abs_j = bpy.path.abspath(raw_j)
-            if os.path.isfile(abs_j):
-                try:
-                    from core.fmodel_parser import parse_skeletal_mesh_json
-                    pm = parse_skeletal_mesh_json(abs_j)
-                    for ms in pm.material_slots:
-                        if ms.slot_name:
-                            vanilla_slots.append(ms.slot_name)
-                except Exception:
-                    pass
-        for ms in obj.material_slots:
-            if ms.material is not None and hasattr(ms.material, "uems"):
-                sn = (ms.material.uems.slot_name or "").strip()
-                if sn and is_silverpalace_vanilla_slot_name(sn):
-                    vanilla_slots.append(sn)
+    vanilla_slots, _ = _prepare_mod_slots(context, obj)
+    if not vanilla_slots and context.scene.uems.game_id == "SilverPalace":
+        vanilla_slots = [ms.material.uems.slot_name for ms in obj.material_slots if ms.material
+                         and is_silverpalace_vanilla_slot_name(ms.material.uems.slot_name)]
 
     clean_name = (slot_name or "Mod_Part").strip().replace(" ", "_")
     mat = bpy.data.materials.new(name=clean_name)
@@ -988,6 +1028,23 @@ def convert_all_slots_to_new_mi(context, obj, only_non_placeholder: bool = False
 
     if obj is None or obj.type != "MESH":
         raise ValueError("请先选中一个 Mesh 物体。")
+
+    if context.scene.uems.game_id == "SilverPalace":
+        if only_non_placeholder:
+            return "原版材质已保留，已有的独立材质无需转换。"
+        _prepare_mod_slots(context, obj)
+        if obj.mode != "OBJECT":
+            raise ValueError("批量转换材质请使用物体模式。")
+        used = {p.material_index for p in obj.data.polygons}
+        move = {}
+        for i in sorted(used):
+            mat = obj.material_slots[i].material
+            if not mat or mat.uems.mode != "reuse_original":
+                continue
+            clone_inherit_scene_material(context, obj, mat, copy_overrides=True)
+            move[i] = obj.active_material_index
+        _move_faces(obj, move)
+        return f"已追加 {len(move)} 个独立继承材质，保留全部原版材质引用。"
 
     converted = 0
     for idx, mslot in enumerate(obj.material_slots):
@@ -1171,6 +1228,8 @@ def clone_inherit_scene_material(
     if not effective_parent.startswith("/Game/"):
         raise ValueError(f"源材质 '{source_mat.name}' 尚未绑定有效的 /Game/... 原版 MI 或父材质路径。")
 
+    _, remap = _prepare_mod_slots(context, target_obj)
+    slot_index = remap.get(slot_index, slot_index)
     cloned = source_mat.copy()
     clean_base = re.sub(r"[^A-Za-z0-9_]+", "_", (new_name or f"Mod_{source_mat.name}").strip()).strip("_") or "Mod_Borrowed"
     cloned.name = clean_base
@@ -1205,7 +1264,14 @@ def clone_inherit_scene_material(
         uems_props._SUPPRESS_PARAM_CALLBACK = False
         uems_props._SUPPRESS_TEX_CALLBACK = False
 
-    if 0 <= slot_index < len(target_obj.material_slots):
+    if context.scene.uems.game_id == "SilverPalace":
+        # Replace face usage, never overwrite a source material or a source slot.
+        count = len(target_obj.material_slots)
+        target_obj.data.materials.append(cloned)
+        target_obj.active_material_index = count
+        if 0 <= slot_index < count:
+            _move_faces(target_obj, {slot_index: count})
+    elif 0 <= slot_index < len(target_obj.material_slots):
         target_obj.material_slots[slot_index].material = cloned
         target_obj.active_material_index = slot_index
     else:

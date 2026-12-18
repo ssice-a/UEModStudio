@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "ue_mod_studio"
-version = "0.6.0"
+version = "0.7.0"
 name = "UE Mod Studio"
 tagline = "Minimalist EFF-style UE5 Mod Workbench: PSK Import, Material Properties Overrides, Toggle Groups & Auto UE Cook"
 maintainer = "UEModStudio"

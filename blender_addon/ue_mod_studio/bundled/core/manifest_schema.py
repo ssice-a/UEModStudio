@@ -163,6 +163,8 @@ class MeshTarget:
     preserve_vertex_colors: bool = True
     import_morph_targets: bool = True
     materials: List[MaterialOverride] = field(default_factory=list)
+    source_material_slots: List[List[str]] = field(default_factory=list)  # ordered [name, native MI] pairs
+    unused_source_slots: List[int] = field(default_factory=list)  # FBX importer drops these
 
 
 @dataclass
@@ -286,6 +288,8 @@ def validate_manifest(manifest: ModManifest, check_files_exist: bool = True) -> 
 
     if not re.match(r"^[A-Za-z0-9_]+$", manifest.mod_id or ""):
         errors.append(f"mod_id '{manifest.mod_id}' must contain only ASCII letters, digits, and underscores.")
+    if manifest.shared_mod_id and not re.match(r"^[A-Za-z0-9_]+$", manifest.shared_mod_id):
+        errors.append(f"shared_mod_id '{manifest.shared_mod_id}' must contain only ASCII letters, digits, and underscores.")
 
     if manifest.bootstrap_mode not in VALID_BOOTSTRAP_MODES:
         errors.append(f"Invalid bootstrap_mode '{manifest.bootstrap_mode}'. Valid: {sorted(VALID_BOOTSTRAP_MODES)}")
@@ -309,6 +313,34 @@ def validate_manifest(manifest: ModManifest, check_files_exist: bool = True) -> 
             errors.append(f"{prefix}.fbx_file does not exist: '{m.fbx_file}'")
         if not m.fbx_file:
             errors.append(f"{prefix}.fbx_file is empty.")
+
+        if manifest.game_id == "SilverPalace":
+            native = m.source_material_slots
+            by_index = {mat.slot_index: mat for mat in m.materials}
+            if not native and any(mat.mode != "reuse_original" for mat in m.materials):
+                errors.append(f"{prefix} 旧清单缺少原版槽表，请用新版插件从 Blender 重新导出。")
+            if set(by_index) != set(range(len(m.materials))):
+                errors.append(f"{prefix} 材质槽必须从 0 连续排列。")
+            if not set(m.unused_source_slots).issubset(range(len(native))):
+                errors.append(f"{prefix} 空槽只能来自原版槽表。")
+            for i_native, pair in enumerate(native):
+                mat = by_index.get(i_native)
+                if (not mat or mat.mode != "reuse_original" or [mat.slot_name, mat.original_mi_path] != pair
+                        or mat.original_mi_path.casefold().startswith("/game/modcontent/")):
+                    errors.append(f"{prefix} 原版材质槽 [{i_native}] 的名称、位置和 MI 引用必须保持不变。")
+
+            def mod_path(path):
+                return (normalize_ue_path(path) == path and path.startswith("/Game/ModContent/") and "\\" not in path
+                        and all(part and "." not in part and part == part.strip() for part in path[1:].split("/")))
+
+            for mat in m.materials:
+                if mat.mode not in {"reuse_original", "new_instance"}:
+                    errors.append(f"{prefix} 禁止覆盖原版材质 [{mat.slot_index}]。")
+                if mat.target_mi_path and not mod_path(mat.target_mi_path):
+                    errors.append(f"{prefix} 新材质只能写入 /Game/ModContent/，请检查 {mat.target_mi_path}")
+                for tex in mat.textures:
+                    if tex.source_file and not mod_path(tex.target_ue_path):
+                        errors.append(f"{prefix} 新贴图只能写入 /Game/ModContent/，请检查 {tex.param_name}")
 
         seen_slots = set()
         for mat in m.materials:
@@ -349,6 +381,14 @@ def validate_manifest(manifest: ModManifest, check_files_exist: bool = True) -> 
             warnings.append(f"toggle_groups[{gi}] ('{g.group_name}') has fewer than 2 states.")
         if g.states and not (0 <= g.default_state < len(g.states)):
             errors.append(f"toggle_groups[{gi}] default_state {g.default_state} out of range [0, {len(g.states)-1}].")
+        if manifest.meshes and manifest.meshes[0].materials:
+            max_slot = max(m.slot_index for m in manifest.meshes[0].materials)
+            for si, st in enumerate(g.states):
+                oob = [idx for idx in (st.show_slots + st.hide_slots) if idx < 0 or idx > max_slot]
+                if oob:
+                    errors.append(
+                        f"toggle_groups[{gi}] ('{g.group_id}') state[{si}] references out-of-range slot(s) {oob} (max={max_slot})."
+                    )
 
     for ai, a in enumerate(manifest.custom_anims):
         if check_files_exist and (not a.fbx_file or not os.path.isfile(a.fbx_file)):
